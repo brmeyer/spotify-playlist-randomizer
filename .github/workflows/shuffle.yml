@@ -10,9 +10,18 @@ on:
         description: "Dry run: report what would change, don't modify playlists"
         type: boolean
         default: false
+      restore_run_id:
+        description: "Undo instead of shuffling: ID of the run whose backups to restore from"
+        type: string
+        default: ""
+      restore_playlist:
+        description: "Undo: link or ID of the playlist to restore (needs the run ID above)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
+  actions: read # to download an earlier run's backups when undoing
 
 concurrency:
   group: shuffle-playlists
@@ -20,21 +29,40 @@ concurrency:
 
 jobs:
   shuffle:
+    if: inputs.restore_run_id == ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+
+      # What each playlist contained after the last run, so unchanged playlists
+      # don't have to be re-read (that's most of Spotify's daily API quota).
+      - name: Load state
+        uses: actions/cache/restore@v4
+        with:
+          path: .state
+          key: shuffle-state-${{ github.run_id }}
+          restore-keys: shuffle-state-
 
       - name: Shuffle
         env:
           SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
           SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
           SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
+          SPOTIFY_CALL_BUDGET: ${{ vars.SPOTIFY_CALL_BUDGET }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           args=()
           if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
           python3 spotify_shuffle.py "${args[@]}"
+
+      # Saved even when the run fails, so an interrupted write is finished next run.
+      - name: Save state
+        if: always() && !inputs.dry_run
+        uses: actions/cache/save@v4
+        with:
+          path: .state
+          key: shuffle-state-${{ github.run_id }}-${{ github.run_attempt }}
 
       # Original playlist orders, in case a run ever needs to be undone.
       - name: Upload backups
@@ -45,3 +73,30 @@ jobs:
           path: backups/
           retention-days: 14
           if-no-files-found: ignore
+
+  restore:
+    if: inputs.restore_run_id != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download backups
+        uses: actions/download-artifact@v5
+        with:
+          name: backups-${{ inputs.restore_run_id }}
+          path: restore
+          run-id: ${{ inputs.restore_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Restore playlist
+        env:
+          SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+          SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+          SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
+          RESTORE_PLAYLIST: ${{ inputs.restore_playlist }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          args=(--restore restore --restore-playlist "$RESTORE_PLAYLIST")
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          python3 spotify_shuffle.py "${args[@]}"

@@ -1,17 +1,27 @@
 #!/usr/bin/env python3
 """Give Spotify playlists a new, purely random stored order.
 
-Every playlist listed in playlists.txt is fetched, a uniformly random permutation
-is drawn (Fisher-Yates via SystemRandom, no weighting or heuristics), and the
-playlist is rewritten in that order: one replace call for the first 100 items,
-then add calls of 100 for the rest. Rewriting resets each item's "date added".
+Every playlist listed in playlists.txt gets a uniformly random permutation
+(Fisher-Yates via SystemRandom, no weighting or heuristics) and is rewritten in
+that order: one replace call for the first 100 items, then add calls of 100.
+Rewriting resets each item's "date added".
 
 Items that can't be played or re-added are DROPPED, not re-added:
-  * greyed-out tracks (unavailable in your account's country, or pulled from Spotify)
-  * local files, and items Spotify returns no data for
+greyed-out tracks, local files, and items Spotify returns no data for.
 
-The original order (including dropped items) is saved to backups/ before any
-write, and the result is re-read and verified afterwards. `--restore FILE`
+Spotify Development Mode apps have a daily API quota, so this script spends as
+few calls as it can:
+  * Playlist contents are remembered in a state file between runs. A playlist is
+    only re-read when Spotify reports it changed (its snapshot_id differs), and
+    otherwise once a week, on a day that's different for each playlist, to catch
+    newly greyed-out tracks. A normal day costs only the writes.
+  * After writing, only the item count is checked (one call).
+  * A per-run call budget stops the script from starting a write it might not be
+    able to finish. Playlists that don't fit wait for the next run.
+  * If a write is interrupted anyway, the state file records it and the next run
+    finishes it before anything else.
+
+The original order is saved to backups/ before any write. `--restore FILE`
 writes a backup's items back in their saved order.
 
 Standard library only. Credentials come from the environment:
@@ -23,6 +33,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
 import random
 import re
@@ -31,6 +42,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,9 +52,14 @@ TOKEN_URL = "https://accounts.spotify.com/api/token"
 WRITE_BATCH = 100  # max URIs per replace/add request
 PAGE_SIZE = 50  # max items per GET page
 MAX_RETRY_AFTER = 300  # seconds; longer than this and we give up instead of waiting
+DEFAULT_CALL_BUDGET = 600  # per run; the observed Development Mode quota was ~800 calls/day
+REFRESH_DAYS = 7  # re-read each playlist at least this often, even if unchanged
 # Refuse to rewrite a playlist if more than this share of it would be dropped:
 # that points to an API change or outage, not to a playlist that's mostly greyed out.
 MAX_DROP_FRACTION = 0.5
+# Refuse to shuffle a playlist that shrank below this share of its last known size
+# since our last run: that is more likely a broken write than a deliberate cleanup.
+MIN_KEEP_FRACTION = 0.5
 
 _rng = random.SystemRandom()
 _ID_RE = re.compile(r"^[A-Za-z0-9]{22}$")
@@ -51,17 +69,36 @@ _URL_RE = re.compile(
 
 
 class SpotifyError(Exception):
-    pass
+    def __init__(self, msg: str, status: int | None = None, ambiguous: bool = False):
+        super().__init__(msg)
+        self.status = status
+        # True when the request may or may not have taken effect (lost response).
+        self.ambiguous = ambiguous
+
+
+class QuotaExceeded(SpotifyError):
+    """Spotify's daily quota is used up; nothing more can be done this run."""
+
+
+class Deferred(Exception):
+    """Not enough call budget left to finish this playlist; try next run."""
 
 
 def log(msg: str) -> None:
     print(msg, flush=True)
 
 
-def gh_error(msg: str) -> None:
-    """Print an error, annotated for GitHub Actions when running there."""
-    prefix = "::error::" if os.environ.get("GITHUB_ACTIONS") == "true" else "ERROR: "
+def _annotate(kind: str, msg: str) -> None:
+    prefix = f"::{kind}::" if os.environ.get("GITHUB_ACTIONS") == "true" else f"{kind.upper()}: "
     print(prefix + msg, file=sys.stderr, flush=True)
+
+
+def gh_error(msg: str) -> None:
+    _annotate("error", msg)
+
+
+def gh_warning(msg: str) -> None:
+    _annotate("warning", msg)
 
 
 # --------------------------------------------------------------------------- #
@@ -141,12 +178,30 @@ def post_token(client_id: str, client_secret: str, form: dict) -> dict:
         raise SpotifyError(f"token request failed ({e.code}): {e.read().decode(errors='replace')}") from None
 
 
+def _is_quota_error(detail: str) -> bool:
+    try:
+        body = json.loads(detail)
+    except ValueError:
+        return False
+    if not isinstance(body, dict):
+        return False
+    err = body.get("error")
+    reason = err.get("reason") if isinstance(err, dict) else None
+    return (reason or body.get("reason")) == "QUOTA_EXCEEDED"
+
+
 class Spotify:
-    def __init__(self, client_id: str, client_secret: str, refresh_token: str):
+    def __init__(self, client_id: str, client_secret: str, refresh_token: str, budget: int | None = None):
         self.client_id = client_id
         self.client_secret = client_secret
         self.refresh_token = refresh_token
+        self.budget = budget
+        self.calls = 0  # Web API requests made, including retries
         self._access_token: str | None = None
+
+    @property
+    def remaining(self) -> float:
+        return math.inf if self.budget is None else self.budget - self.calls
 
     def _refresh(self) -> None:
         resp = post_token(
@@ -168,17 +223,20 @@ class Spotify:
         if params:
             url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
         data = json.dumps(body).encode() if body is not None else None
-        # A request whose outcome is unknown (5xx / network error) is only retried when
-        # repeating it cannot change the result: reads, and full replaces. Adds are not
-        # retried, so a lost response can't duplicate tracks.
+        # Requests whose outcome is unknown (5xx / network error) are retried here only
+        # when repeating them can't change the result: reads and full replaces. Adds are
+        # handed back to the caller marked `ambiguous`, so it can check before retrying.
         idempotent = method in ("GET", "PUT")
 
         reauthed = False
         attempt = 0
         while True:
             attempt += 1
+            if self.remaining <= 0:
+                raise Deferred(f"call budget of {self.budget} used up")
             if self._access_token is None:
                 self._refresh()
+            self.calls += 1
             req = urllib.request.Request(
                 url,
                 data=data,
@@ -197,22 +255,83 @@ class Spotify:
                 if e.code == 401 and not reauthed:
                     self._access_token, reauthed = None, True
                     continue
-                if e.code == 429 and attempt <= 8:
+                if e.code == 429:
                     wait = int(e.headers.get("Retry-After") or 5)
-                    if wait > MAX_RETRY_AFTER:
-                        raise SpotifyError(f"rate limited for {wait}s on {method} {url}: {detail}") from None
+                    if _is_quota_error(detail):
+                        hours = wait / 3600
+                        raise QuotaExceeded(
+                            f"Spotify's API quota is used up (resets in about {hours:.1f}h)", 429
+                        ) from None
+                    if wait > MAX_RETRY_AFTER or attempt > 8:
+                        raise SpotifyError(f"rate limited for {wait}s on {method} {url}: {detail}", 429) from None
                     log(f"  rate limited, waiting {wait}s")
                     time.sleep(wait + 1)
                     continue
                 if e.code >= 500 and idempotent and attempt <= 5:
                     time.sleep(2 ** attempt)
                     continue
-                raise SpotifyError(f"{method} {url} -> HTTP {e.code}: {detail}") from None
+                raise SpotifyError(
+                    f"{method} {url} -> HTTP {e.code}: {detail}", e.code, ambiguous=e.code >= 500
+                ) from None
             except urllib.error.URLError as e:
                 if idempotent and attempt <= 5:
                     time.sleep(2 ** attempt)
                     continue
-                raise SpotifyError(f"{method} {url} failed: {e.reason}") from None
+                raise SpotifyError(f"{method} {url} failed: {e.reason}", ambiguous=True) from None
+
+
+# --------------------------------------------------------------------------- #
+# State between runs
+# --------------------------------------------------------------------------- #
+
+class State:
+    """Per-playlist memory between runs, stored as JSON.
+
+    playlists[pid] = {
+      "name", "uris": current (or intended) order, "snapshot_id": Spotify's version
+      after our last write, "pending": True while a write is unfinished,
+      "full_read_day": day number of the last full read, "last_shuffled": ISO time
+    }
+    """
+
+    def __init__(self, path: Path | None, readonly: bool = False):
+        self.path = path
+        self.readonly = readonly
+        self.data: dict = {"version": 1, "playlists": {}}
+        if path and path.exists():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if loaded.get("version") == 1:
+                    self.data = loaded
+            except ValueError:
+                gh_warning(f"state file {path} is unreadable; starting fresh")
+
+    def get(self, pid: str) -> dict | None:
+        return self.data["playlists"].get(pid)
+
+    def put(self, pid: str, rec: dict) -> None:
+        self.data["playlists"][pid] = rec
+        self.save()
+
+    def save(self) -> None:
+        if not self.path or self.readonly:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(self.path)
+
+
+def today_number() -> int:
+    return int(time.time() // 86400)
+
+
+def refresh_due(pid: str, rec: dict, today: int) -> bool:
+    """Weekly full re-read, on a fixed weekday per playlist so they don't all land together."""
+    last = rec.get("full_read_day", -10**9)
+    if last == today:
+        return False
+    return today - last >= REFRESH_DAYS or (today + zlib.crc32(pid.encode())) % REFRESH_DAYS == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -252,27 +371,82 @@ def drop_reason(entry: dict) -> str | None:
     return None
 
 
-def get_items(sp, pid: str) -> list[dict]:
-    entries: list[dict] = []
-    url: str | None = f"/playlists/{pid}/items"
-    params: dict | None = {
-        "limit": PAGE_SIZE,
-        "offset": 0,
-        "additional_types": "track,episode",
-        # A market is what makes Spotify report `is_playable`, i.e. which tracks are greyed out.
-        "market": "from_token",
-    }
-    while url:
-        page = sp.request("GET", url, params)
-        entries.extend(page.get("items") or [])
-        url, params = page.get("next"), None  # `next` already carries the query string
+def write_cost(n: int) -> int:
+    """Calls needed to write n items and check the result."""
+    return max(1, math.ceil(n / WRITE_BATCH)) + 1
+
+
+def _items_page(sp, pid: str, offset: int, limit: int) -> dict:
+    # Pages are requested explicitly rather than by following `next`, which Spotify
+    # rewrites and which can drop query parameters such as `market`.
+    return sp.request(
+        "GET",
+        f"/playlists/{pid}/items",
+        {
+            "limit": limit,
+            "offset": offset,
+            "additional_types": "track,episode",
+            # A market is what makes Spotify report `is_playable`, i.e. which tracks are greyed out.
+            "market": "from_token",
+        },
+    )
+
+
+def playlist_total(sp, pid: str) -> int:
+    return int(_items_page(sp, pid, 0, 1).get("total", 0))
+
+
+def get_items(sp, pid: str, reserve_for_writes: bool = False) -> list[dict]:
+    """Read every item. With reserve_for_writes, give up after the first page (raising
+    Deferred) if the budget can't also cover rewriting the playlist afterwards."""
+    first = _items_page(sp, pid, 0, PAGE_SIZE)
+    total = int(first.get("total", 0))
+    pages_left = max(0, math.ceil(total / PAGE_SIZE) - 1)
+    needed = pages_left + (write_cost(total) if reserve_for_writes else 0)
+    if needed > sp.remaining:
+        raise Deferred(f"needs about {needed} more calls, {int(sp.remaining)} left in this run's budget")
+    entries = list(first.get("items") or [])
+    for offset in range(PAGE_SIZE, total, PAGE_SIZE):
+        entries.extend(_items_page(sp, pid, offset, PAGE_SIZE).get("items") or [])
     return entries
 
 
-def replace_all(sp, pid: str, uris: list[str]) -> None:
-    sp.request("PUT", f"/playlists/{pid}/items", body={"uris": uris[:WRITE_BATCH]})
+def _post_batch(sp, pid: str, batch: list[str], before: int) -> dict:
+    """Append one batch. If the response is lost, check whether it landed before retrying,
+    so an interrupted request can never duplicate tracks."""
+    for attempt in range(3):
+        try:
+            return sp.request("POST", f"/playlists/{pid}/items", body={"uris": batch})
+        except SpotifyError as e:
+            if not e.ambiguous or isinstance(e, QuotaExceeded):
+                raise
+            time.sleep(2 ** attempt)
+            total = playlist_total(sp, pid)
+            if total == before + len(batch):
+                log(f"  add at position {before} failed with {e.status or 'a network error'} but did land")
+                return {}
+            if total != before:
+                raise SpotifyError(
+                    f"playlist {pid} has {total} items after an interrupted add; expected {before} "
+                    f"or {before + len(batch)}"
+                ) from None
+            log(f"  add at position {before} failed with {e.status or 'a network error'}; retrying")
+    raise SpotifyError(f"adding items to {pid} at position {before} kept failing")
+
+
+def write_all(sp, pid: str, uris: list[str], on_progress=None) -> str | None:
+    """Replace the playlist's contents with `uris`. Returns the final snapshot_id
+    if Spotify reported one. `on_progress(snapshot_id)` is called after each call."""
+    resp = sp.request("PUT", f"/playlists/{pid}/items", body={"uris": uris[:WRITE_BATCH]})
+    snap = resp.get("snapshot_id")
+    if on_progress:
+        on_progress(snap)
     for i in range(WRITE_BATCH, len(uris), WRITE_BATCH):
-        sp.request("POST", f"/playlists/{pid}/items", body={"uris": uris[i : i + WRITE_BATCH]})
+        resp = _post_batch(sp, pid, uris[i : i + WRITE_BATCH], i)
+        snap = resp.get("snapshot_id")  # None if unknown (lost response)
+        if on_progress:
+            on_progress(snap)
+    return snap
 
 
 def check_access(sp, pid: str, me: str) -> dict:
@@ -286,22 +460,13 @@ def check_access(sp, pid: str, me: str) -> dict:
     return meta
 
 
-def write_backup(backup_dir: Path, pid: str, meta: dict, entries: list[dict]) -> Path:
+def write_backup(backup_dir: Path, pid: str, name: str | None, snapshot: str | None, items: list[dict]) -> Path:
     backup_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = backup_dir / f"{stamp}_{pid}.json"
     path.write_text(
         json.dumps(
-            {
-                "playlist_id": pid,
-                "name": meta.get("name"),
-                "snapshot_id": meta.get("snapshot_id"),
-                "saved_at": stamp,
-                "items": [
-                    {"uri": entry_uri(e), "name": entry_name(e), "dropped": drop_reason(e)}
-                    for e in entries
-                ],
-            },
+            {"playlist_id": pid, "name": name, "snapshot_id": snapshot, "saved_at": stamp, "items": items},
             indent=1,
         ),
         encoding="utf-8",
@@ -309,50 +474,103 @@ def write_backup(backup_dir: Path, pid: str, meta: dict, entries: list[dict]) ->
     return path
 
 
-def verify(sp, pid: str, expected: list[str], backup: Path | None) -> None:
-    actual = [entry_uri(e) for e in get_items(sp, pid)]
-    if actual != expected:
-        where = f" Original order saved in {backup}; restore with --restore." if backup else ""
-        raise SpotifyError(
-            f"verification failed for {pid}: expected {len(expected)} items in the new order, "
-            f"found {len(actual)} that do not match.{where}"
-        )
-
-
-def shuffle_playlist(sp, pid: str, me: str, dry_run: bool, backup_dir: Path) -> None:
+def shuffle_playlist(sp, pid: str, me: str, state: State, today: int, dry_run: bool, backup_dir: Path) -> None:
     meta = check_access(sp, pid, me)
     name = meta.get("name") or pid
-    entries = get_items(sp, pid)
+    snap = meta.get("snapshot_id")
+    rec = state.get(pid)
+    unchanged = bool(rec and snap and rec.get("snapshot_id") == snap)
+    pending = bool(rec and rec.get("pending"))
 
-    keep = [e for e in entries if drop_reason(e) is None]
-    dropped = [e for e in entries if drop_reason(e) is not None]
-    n = len(entries)
+    if unchanged and (pending or not refresh_due(pid, rec, today)):
+        # Spotify says the playlist is exactly as we left it, so we already know its contents.
+        uris = list(rec["uris"])
+        how = "finishing an interrupted write" if pending else "contents unchanged since last run"
+        if write_cost(len(uris)) > sp.remaining:
+            raise Deferred(f"needs {write_cost(len(uris))} calls, {int(sp.remaining)} left in this run's budget")
+        backup_items = [{"uri": u, "name": None, "dropped": None} for u in uris]
+        dropped: list[dict] = []
+        full_read_day = rec.get("full_read_day")
+    else:
+        entries = get_items(sp, pid, reserve_for_writes=not dry_run)
+        n = len(entries)
+        keep = [entry_uri(e) for e in entries if drop_reason(e) is None]
+        dropped = [e for e in entries if drop_reason(e) is not None]
+        backup_items = [{"uri": entry_uri(e), "name": entry_name(e), "dropped": drop_reason(e)} for e in entries]
+        full_read_day = today
 
-    if len(keep) < 2 and not dropped:
-        log(f"- {name}: {n} item(s), nothing to shuffle")
+        if n and len(dropped) / n > MAX_DROP_FRACTION:
+            raise SpotifyError(
+                f"{name}: {len(dropped)} of {n} items would be dropped as unavailable. That is more "
+                f"than {MAX_DROP_FRACTION:.0%}, which suggests an API problem; playlist left unchanged"
+            )
+        if pending:
+            # A write was interrupted and the playlist was also changed since. Keep everything
+            # we meant to write, plus anything added in the meantime.
+            extras = Counter(keep) - Counter(rec["uris"])
+            uris = list(rec["uris"]) + list(extras.elements())
+            how = "repairing an interrupted write"
+        else:
+            last_count = len(rec["uris"]) if rec else 0
+            if last_count and n < MIN_KEEP_FRACTION * last_count:
+                raise SpotifyError(
+                    f"{name}: has {n} items but had {last_count} after the last run. Shrinking by "
+                    f"more than {1 - MIN_KEEP_FRACTION:.0%} looks like damage, so it was left unchanged. "
+                    f"If the cleanup was deliberate, delete .state/ (or the Actions cache) to accept it"
+                )
+            uris = keep
+            how = "re-read" if rec else "first read"
+
+    if len(uris) < 2 and not dropped:
+        log(f"- {name}: {len(uris)} item(s), nothing to shuffle")
         return
-    if n and len(dropped) / n > MAX_DROP_FRACTION:
-        raise SpotifyError(
-            f"{name}: {len(dropped)} of {n} items would be dropped as unavailable. That is more "
-            f"than {MAX_DROP_FRACTION:.0%}, which suggests an API problem; playlist left unchanged"
-        )
 
-    uris = [entry_uri(e) for e in keep]
     _rng.shuffle(uris)  # uniform Fisher-Yates
-
     drop_note = f", dropping {len(dropped)} unavailable" if dropped else ""
+
     if dry_run:
-        log(f"- {name}: {n} items, would shuffle {len(uris)}{drop_note}")
+        log(f"- {name}: {len(uris)} items ({how}), would shuffle{drop_note}")
         for e in dropped:
             log(f"    would drop: {entry_name(e) or entry_uri(e) or '(unknown)'} [{drop_reason(e)}]")
         return
 
-    backup = write_backup(backup_dir, pid, meta, entries)
-    log(f"- {name}: {n} items, shuffling {len(uris)}{drop_note}")
+    backup = write_backup(backup_dir, pid, name, snap, backup_items)
+    log(f"- {name}: {len(uris)} items ({how}), shuffling{drop_note}")
     for e in dropped:
         log(f"    dropped: {entry_name(e) or entry_uri(e) or '(unknown)'} [{drop_reason(e)}]")
-    replace_all(sp, pid, uris)
-    verify(sp, pid, uris, backup)
+
+    new_rec = {
+        "name": name,
+        "uris": uris,
+        "snapshot_id": snap,
+        "pending": True,
+        "full_read_day": full_read_day,
+        "last_shuffled": (rec or {}).get("last_shuffled"),
+    }
+    state.put(pid, new_rec)
+
+    def progress(s: str | None) -> None:
+        # Track the playlist's version during the write, so that if it's interrupted the
+        # next run can tell whether anyone touched the playlist in between.
+        new_rec["snapshot_id"] = s
+        state.save()
+
+    final_snap = write_all(sp, pid, uris, progress)
+
+    total = playlist_total(sp, pid)
+    if total != len(uris):
+        raise SpotifyError(
+            f"{name}: expected {len(uris)} items after writing, found {total}. The next run will "
+            f"rewrite it; original order saved in {backup}"
+        )
+    if final_snap is None:
+        final_snap = sp.request("GET", f"/playlists/{pid}").get("snapshot_id")
+    new_rec.update(
+        snapshot_id=final_snap,
+        pending=False,
+        last_shuffled=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    )
+    state.put(pid, new_rec)
     log("  done, verified")
 
 
@@ -373,22 +591,59 @@ def restore_playlist(sp, backup_file: Path, me: str, dry_run: bool) -> None:
     skipped = len(items) - len(uris)
     note = f" ({skipped} local/unknown item(s) can't be restored)" if skipped else ""
     log(f"- {name}: restoring {len(uris)} item(s) in their order from {backup_file}{note}")
-    if not dry_run:
-        replace_all(sp, pid, uris)
-        verify(sp, pid, uris, None)
-        log("  restored, verified")
+    if dry_run:
+        return
+    write_all(sp, pid, uris)
+    total = playlist_total(sp, pid)
+    if total != len(uris):
+        raise SpotifyError(f"{name}: expected {len(uris)} items after restoring, found {total}")
+    log("  restored, verified")
 
 
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
-def client_from_env() -> Spotify:
+def client_from_env(budget: int | None) -> Spotify:
     names = ("SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET", "SPOTIFY_REFRESH_TOKEN")
     missing = [n for n in names if not os.environ.get(n)]
     if missing:
         raise SystemExit(f"missing environment variable(s): {', '.join(missing)} (see README)")
-    return Spotify(*(os.environ[n] for n in names))
+    return Spotify(*(os.environ[n] for n in names), budget=budget)
+
+
+def run(sp, ids: list[str], state: State, today: int, dry_run: bool, backup_dir: Path) -> int:
+    me = sp.request("GET", "/me")["id"]
+    log(f"Shuffling {len(ids)} playlist(s) for {me}{' (dry run)' if dry_run else ''}")
+
+    # Unfinished writes first, then whatever has waited longest (never-shuffled first),
+    # so playlists deferred for budget reasons go first next time.
+    def priority(pid: str):
+        rec = state.get(pid) or {}
+        return (not rec.get("pending"), rec.get("last_shuffled") or "")
+
+    failures, deferred = 0, []
+    for i, pid in enumerate(sorted(ids, key=priority)):
+        try:
+            shuffle_playlist(sp, pid, me, state, today, dry_run, backup_dir)
+        except QuotaExceeded as e:
+            rest = len(ids) - i
+            gh_error(f"{e}. Stopping; {rest} playlist(s) not done this run will go first next run.")
+            failures += 1
+            break
+        except Deferred as e:
+            deferred.append(pid)
+            name = (state.get(pid) or {}).get("name") or pid
+            gh_warning(f"{name}: deferred to the next run ({e})")
+        except SpotifyError as e:
+            failures += 1
+            gh_error(str(e))
+
+    log(f"API calls this run: {sp.calls}" + (f" of a {sp.budget} budget" if sp.budget else ""))
+    if failures:
+        gh_error(f"{failures} of {len(ids)} playlist(s) failed")
+        return 1
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -396,33 +651,51 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--playlists", type=Path, default=here / "playlists.txt", help="playlist list file")
     p.add_argument("--backup-dir", type=Path, default=here / "backups", help="where to save original orders")
+    p.add_argument("--state", type=Path, default=here / ".state" / "state.json", help="state file between runs")
+    p.add_argument(
+        "--budget",
+        type=int,
+        default=int(os.environ.get("SPOTIFY_CALL_BUDGET") or DEFAULT_CALL_BUDGET),
+        help=f"max Web API calls this run (default {DEFAULT_CALL_BUDGET}, or $SPOTIFY_CALL_BUDGET); 0 = unlimited",
+    )
     p.add_argument("--dry-run", action="store_true", help="report what would happen; change nothing")
-    p.add_argument("--restore", type=Path, metavar="BACKUP_JSON", help="restore one playlist from a backup file")
+    p.add_argument(
+        "--restore",
+        type=Path,
+        metavar="BACKUP",
+        help="restore one playlist from a backup file, or from the newest backup of "
+        "--restore-playlist in a backup directory",
+    )
+    p.add_argument("--restore-playlist", metavar="PLAYLIST", help="playlist URL/URI/ID, with --restore DIR")
     args = p.parse_args(argv)
 
-    sp = client_from_env()
-    me = sp.request("GET", "/me")["id"]
-
     if args.restore:
-        restore_playlist(sp, args.restore, me, args.dry_run)
+        backup = find_backup(args.restore, args.restore_playlist)
+        sp = client_from_env(None)
+        me = sp.request("GET", "/me")["id"]
+        restore_playlist(sp, backup, me, args.dry_run)
         return 0
 
     ids = read_playlist_file(args.playlists)
     if not ids:
         raise SystemExit(f"no playlists listed in {args.playlists}")
-    log(f"Shuffling {len(ids)} playlist(s) for {me}{' (dry run)' if args.dry_run else ''}")
+    sp = client_from_env(args.budget or None)
+    state = State(args.state, readonly=args.dry_run)
+    return run(sp, ids, state, today_number(), args.dry_run, args.backup_dir)
 
-    failures = 0
-    for pid in ids:
-        try:
-            shuffle_playlist(sp, pid, me, args.dry_run, args.backup_dir)
-        except SpotifyError as e:
-            failures += 1
-            gh_error(str(e))
-    if failures:
-        gh_error(f"{failures} of {len(ids)} playlist(s) failed")
-        return 1
-    return 0
+
+def find_backup(path: Path, playlist: str | None) -> Path:
+    if path.is_file():
+        return path
+    if not path.is_dir():
+        raise SystemExit(f"{path} is not a backup file or directory")
+    pid = parse_playlist_ref(playlist or "")
+    if not pid:
+        raise SystemExit("--restore with a directory needs --restore-playlist")
+    matches = sorted(path.rglob(f"*_{pid}.json"))
+    if not matches:
+        raise SystemExit(f"no backup for playlist {pid} under {path}")
+    return matches[-1]
 
 
 if __name__ == "__main__":
