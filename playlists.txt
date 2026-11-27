@@ -1,0 +1,30 @@
+# Playlists to shuffle daily, one per line.
+#
+# Any of these forms works (copy from Spotify: playlist "..." menu > Share > Copy link):
+#   https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc123
+#   spotify:playlist:37i9dQZF1DXcBWIGoYBM5M
+#   37i9dQZF1DXcBWIGoYBM5M
+#
+# Anything after the link on the same line is ignored, so you can label lines:
+#   https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M  Morning mix
+#
+# Only playlists you own (or collaborate on) can be reordered. Albums can't.
+# Lines starting with # are ignored.
+
+# Christian Rap
+https://open.spotify.com/playlist/0G0QlwLsXfL3ff0nX8wc1S?si=398addee39fe4278
+
+# Classic Rock
+https://open.spotify.com/playlist/2KvA8ubKNY9aK0tkT5hnbO?si=2fcd3e2554824125
+
+# Classical/Instrumental
+https://open.spotify.com/playlist/1fdZrdw4KkmrbTjMi25fd4?si=e56872185a5d4081
+
+# Electronic/Ambient
+https://open.spotify.com/playlist/0gzTkdbAu9Mh7zjJebsGAL?si=c2d6239ac5894e13
+
+# Liked Songs - RANDOMIZED
+https://open.spotify.com/playlist/7IvvwSJkJrHf5svLEE3v6V?si=08d289f041ad427c
+
+# Metal
+https://open.spotify.com/playlist/5tiUSLCc2gT1uRYzxQdr3U?si=3b9a3a8129dc4724

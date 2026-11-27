@@ -1,0 +1,47 @@
+name: Shuffle playlists
+
+on:
+  schedule:
+    # Daily at 09:23 UTC (off the hour; GitHub delays jobs queued at :00).
+    - cron: "23 9 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: report what would change, don't modify playlists"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shuffle-playlists
+  cancel-in-progress: false
+
+jobs:
+  shuffle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Shuffle
+        env:
+          SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+          SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+          SPOTIFY_REFRESH_TOKEN: ${{ secrets.SPOTIFY_REFRESH_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          args=()
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          python3 spotify_shuffle.py "${args[@]}"
+
+      # Original playlist orders, in case a run ever needs to be undone.
+      - name: Upload backups
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: backups-${{ github.run_id }}
+          path: backups/
+          retention-days: 14
+          if-no-files-found: ignore

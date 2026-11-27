@@ -1,0 +1,6 @@
+backups/
+__pycache__/
+*.pyc
+.env
+.idea
+*.iml
