@@ -38,14 +38,15 @@ In the repo, go to **Settings → Secrets and variables → Actions → New repo
 Paste share links into `playlists.txt` (in Spotify: **… → Share → Copy link to playlist**), commit, and push. You can only reorder playlists you own or collaborate on. Album links are rejected.
 
 ### 5. Test it
-Go to **Actions → Shuffle playlists → Run workflow**, and tick **Dry run** first. The log shows each playlist and which write method it would use. Then run it for real, or wait for the daily schedule.
+Go to **Actions → Shuffle playlists → Run workflow**, and tick **Dry run** first. The log shows each playlist's size and lists any greyed-out tracks that would be removed. Then run it for real, or wait for the daily schedule.
 
 ## How it writes
 
-The method is chosen automatically for each playlist:
+The shuffled list is written back in batches of 100, Spotify's maximum per request. A 3,000-track playlist takes about 150 API calls in total (reading, writing and checking), which is well under a minute. Spotify resets each track's **"date added"** when this happens.
 
-- **replace** (the normal case): the shuffled list is written back in batches of 100, which takes a handful of API calls. Spotify resets each track's **"date added"** when this happens.
-- **reorder**: used when a playlist contains **local files** or **unavailable/greyed-out tracks**. These can't be re-added through the API, so a replace would silently delete them. Instead, items are moved one at a time into the random order, so nothing is lost. This takes up to one API call per track and is slower, but it is still well within limits for a daily run.
+**Greyed-out tracks are removed.** Tracks that are unavailable in your account's country, or pulled from Spotify, aren't re-added. Neither are local files. Every run logs what it drops, and the backup keeps them, so `--restore` can put greyed-out tracks back. Local files can't be added through the API at all.
+
+As a safety check, if more than half of a playlist would be dropped, that playlist is left untouched and the run fails. That usually means a Spotify outage or API change, not a playlist that's really mostly greyed out.
 
 After every write, the playlist is re-read and checked against the intended order. A mismatch fails the run with an error.
 
@@ -69,7 +70,7 @@ python3 -m unittest discover -s tests     # offline tests, no credentials needed
 
 ## Notes
 
-- **Cost:** free. A run takes well under a minute for replace-mode playlists. In a private repo that uses about 30 of the 2,000 free Actions minutes per month; public repos have unlimited minutes.
+- **Cost:** free. A run takes about a minute even with several large playlists. In a private repo that uses about 30 of the 2,000 free Actions minutes per month; public repos have unlimited minutes.
 - **Use a private repo.** GitHub automatically disables scheduled workflows in *public* repos after 60 days with no commits. Private repos don't have this problem. If you go public, re-enable the workflow from the Actions tab when GitHub emails you about it.
 - **Timing:** GitHub's cron can run late by a few minutes to an hour at busy times. To change the time, edit the `cron` line, which is in UTC.
 - **If runs fail with `invalid_grant`:** the refresh token was revoked (for example, you removed the app's access in your Spotify account settings). Re-run `auth.py` and update the secret.

@@ -3,18 +3,16 @@
 
 Every playlist listed in playlists.txt is fetched, a uniformly random permutation
 is drawn (Fisher-Yates via SystemRandom, no weighting or heuristics), and the
-playlist is rewritten in that order.
+playlist is rewritten in that order: one replace call for the first 100 items,
+then add calls of 100 for the rest. Rewriting resets each item's "date added".
 
-Two write strategies, chosen per playlist automatically:
-  * replace  - rewrite the playlist with the shuffled URI list (fast, a few calls).
-               Resets each item's "date added".
-  * reorder  - move items one at a time into the shuffled order (<= n-1 calls).
-               Used whenever the playlist has local files or unavailable items,
-               because those cannot be re-added through the API and a replace
-               would silently drop them.
+Items that can't be played or re-added are DROPPED, not re-added:
+  * greyed-out tracks (unavailable in your account's country, or pulled from Spotify)
+  * local files, and items Spotify returns no data for
 
-The original order is saved to backups/ before any write, and the result is
-re-read and verified afterwards. `--restore FILE` puts a backup's order back.
+The original order (including dropped items) is saved to backups/ before any
+write, and the result is re-read and verified afterwards. `--restore FILE`
+writes a backup's items back in their saved order.
 
 Standard library only. Credentials come from the environment:
   SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET, SPOTIFY_REFRESH_TOKEN
@@ -33,7 +31,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -42,6 +39,9 @@ TOKEN_URL = "https://accounts.spotify.com/api/token"
 WRITE_BATCH = 100  # max URIs per replace/add request
 PAGE_SIZE = 50  # max items per GET page
 MAX_RETRY_AFTER = 300  # seconds; longer than this and we give up instead of waiting
+# Refuse to rewrite a playlist if more than this share of it would be dropped:
+# that points to an API change or outage, not to a playlist that's mostly greyed out.
+MAX_DROP_FRACTION = 0.5
 
 _rng = random.SystemRandom()
 _ID_RE = re.compile(r"^[A-Za-z0-9]{22}$")
@@ -169,8 +169,9 @@ class Spotify:
             url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
         data = json.dumps(body).encode() if body is not None else None
         # A request whose outcome is unknown (5xx / network error) is only retried when
-        # repeating it cannot change the result: reads, and full replaces.
-        idempotent = method == "GET" or (method == "PUT" and body is not None and "uris" in body)
+        # repeating it cannot change the result: reads, and full replaces. Adds are not
+        # retried, so a lost response can't duplicate tracks.
+        idempotent = method in ("GET", "PUT")
 
         reauthed = False
         attempt = 0
@@ -218,27 +219,49 @@ class Spotify:
 # Playlist operations
 # --------------------------------------------------------------------------- #
 
-def entry_uri(entry: dict) -> str | None:
+def _obj(entry: dict) -> dict:
     # Current API nests the track/episode under "item"; "track" is the pre-2026 name.
-    obj = entry.get("item") or entry.get("track") or {}
-    return obj.get("uri")
+    return entry.get("item") or entry.get("track") or {}
+
+
+def entry_uri(entry: dict) -> str | None:
+    """The URI to write back for this entry.
+
+    Reading with a market applies Spotify's track relinking: a track may come back
+    as a substitute version, with the playlist's real track in `linked_from`.
+    Writing the real one back keeps the playlist's contents exactly as they were.
+    """
+    obj = _obj(entry)
+    return (obj.get("linked_from") or {}).get("uri") or obj.get("uri")
 
 
 def entry_name(entry: dict) -> str | None:
-    obj = entry.get("item") or entry.get("track") or {}
-    return obj.get("name")
+    return _obj(entry).get("name")
 
 
-def is_replaceable(entry: dict) -> bool:
-    """True if the entry can be re-added to a playlist by URI."""
+def drop_reason(entry: dict) -> str | None:
+    """Why this entry won't be re-added, or None if it will be."""
+    obj = _obj(entry)
     uri = entry_uri(entry)
-    return bool(uri) and not entry.get("is_local") and not uri.startswith("spotify:local:")
+    if entry.get("is_local") or (uri or "").startswith("spotify:local:"):
+        return "local file"
+    if not obj or not uri:
+        return "no data from Spotify"
+    if obj.get("is_playable") is False:
+        return "unavailable (greyed out)"
+    return None
 
 
 def get_items(sp, pid: str) -> list[dict]:
     entries: list[dict] = []
     url: str | None = f"/playlists/{pid}/items"
-    params: dict | None = {"limit": PAGE_SIZE, "offset": 0, "additional_types": "track,episode"}
+    params: dict | None = {
+        "limit": PAGE_SIZE,
+        "offset": 0,
+        "additional_types": "track,episode",
+        # A market is what makes Spotify report `is_playable`, i.e. which tracks are greyed out.
+        "market": "from_token",
+    }
     while url:
         page = sp.request("GET", url, params)
         entries.extend(page.get("items") or [])
@@ -250,37 +273,6 @@ def replace_all(sp, pid: str, uris: list[str]) -> None:
     sp.request("PUT", f"/playlists/{pid}/items", body={"uris": uris[:WRITE_BATCH]})
     for i in range(WRITE_BATCH, len(uris), WRITE_BATCH):
         sp.request("POST", f"/playlists/{pid}/items", body={"uris": uris[i : i + WRITE_BATCH]})
-
-
-def reorder_moves(current: list, target: list) -> list[tuple[int, int]]:
-    """Moves (range_start, insert_before) that turn `current` into `target`.
-
-    Works position by position: for slot i, find the wanted element further down
-    and move it up into place. At most len-1 moves; duplicates are handled because
-    slots before i are already final.
-    """
-    if Counter(current) != Counter(target):
-        raise ValueError("current and target do not contain the same items")
-    cur = list(current)
-    moves: list[tuple[int, int]] = []
-    for i, want in enumerate(target):
-        if cur[i] == want:
-            continue
-        j = cur.index(want, i + 1)
-        moves.append((j, i))
-        cur.insert(i, cur.pop(j))
-    return moves
-
-
-def apply_moves(sp, pid: str, moves: list[tuple[int, int]], snapshot_id: str | None) -> None:
-    for k, (start, before) in enumerate(moves, 1):
-        body = {"range_start": start, "insert_before": before, "range_length": 1}
-        if snapshot_id:
-            body["snapshot_id"] = snapshot_id
-        resp = sp.request("PUT", f"/playlists/{pid}/items", body=body)
-        snapshot_id = resp.get("snapshot_id", snapshot_id)
-        if k % 100 == 0:
-            log(f"  moved {k}/{len(moves)}")
 
 
 def check_access(sp, pid: str, me: str) -> dict:
@@ -306,7 +298,7 @@ def write_backup(backup_dir: Path, pid: str, meta: dict, entries: list[dict]) ->
                 "snapshot_id": meta.get("snapshot_id"),
                 "saved_at": stamp,
                 "items": [
-                    {"uri": entry_uri(e), "name": entry_name(e), "is_local": bool(e.get("is_local"))}
+                    {"uri": entry_uri(e), "name": entry_name(e), "dropped": drop_reason(e)}
                     for e in entries
                 ],
             },
@@ -317,7 +309,7 @@ def write_backup(backup_dir: Path, pid: str, meta: dict, entries: list[dict]) ->
     return path
 
 
-def verify(sp, pid: str, expected: list, backup: Path | None) -> None:
+def verify(sp, pid: str, expected: list[str], backup: Path | None) -> None:
     actual = [entry_uri(e) for e in get_items(sp, pid)]
     if actual != expected:
         where = f" Original order saved in {backup}; restore with --restore." if backup else ""
@@ -331,58 +323,59 @@ def shuffle_playlist(sp, pid: str, me: str, dry_run: bool, backup_dir: Path) -> 
     meta = check_access(sp, pid, me)
     name = meta.get("name") or pid
     entries = get_items(sp, pid)
+
+    keep = [e for e in entries if drop_reason(e) is None]
+    dropped = [e for e in entries if drop_reason(e) is not None]
     n = len(entries)
-    if n < 2:
+
+    if len(keep) < 2 and not dropped:
         log(f"- {name}: {n} item(s), nothing to shuffle")
         return
+    if n and len(dropped) / n > MAX_DROP_FRACTION:
+        raise SpotifyError(
+            f"{name}: {len(dropped)} of {n} items would be dropped as unavailable. That is more "
+            f"than {MAX_DROP_FRACTION:.0%}, which suggests an API problem; playlist left unchanged"
+        )
 
-    order = list(range(n))
-    _rng.shuffle(order)  # uniform Fisher-Yates
-    expected = [entry_uri(entries[i]) for i in order]
+    uris = [entry_uri(e) for e in keep]
+    _rng.shuffle(uris)  # uniform Fisher-Yates
 
-    unreplaceable = sum(not is_replaceable(e) for e in entries)
-    mode = "replace" if unreplaceable == 0 else "reorder"
-    why = "" if mode == "replace" else f" ({unreplaceable} local/unavailable item(s) must be kept in place)"
-
+    drop_note = f", dropping {len(dropped)} unavailable" if dropped else ""
     if dry_run:
-        log(f"- {name}: {n} items, would shuffle using {mode}{why}")
+        log(f"- {name}: {n} items, would shuffle {len(uris)}{drop_note}")
+        for e in dropped:
+            log(f"    would drop: {entry_name(e) or entry_uri(e) or '(unknown)'} [{drop_reason(e)}]")
         return
 
     backup = write_backup(backup_dir, pid, meta, entries)
-    log(f"- {name}: {n} items, shuffling using {mode}{why}")
-    if mode == "replace":
-        replace_all(sp, pid, expected)
-    else:
-        moves = reorder_moves(list(range(n)), order)
-        apply_moves(sp, pid, moves, meta.get("snapshot_id"))
-    verify(sp, pid, expected, backup)
-    log(f"  done, verified")
+    log(f"- {name}: {n} items, shuffling {len(uris)}{drop_note}")
+    for e in dropped:
+        log(f"    dropped: {entry_name(e) or entry_uri(e) or '(unknown)'} [{drop_reason(e)}]")
+    replace_all(sp, pid, uris)
+    verify(sp, pid, uris, backup)
+    log("  done, verified")
 
 
 def restore_playlist(sp, backup_file: Path, me: str, dry_run: bool) -> None:
     data = json.loads(backup_file.read_text(encoding="utf-8"))
     pid = data["playlist_id"]
     meta = check_access(sp, pid, me)
-    target = [it["uri"] for it in data["items"]]
-    current = [entry_uri(e) for e in get_items(sp, pid)]
     name = meta.get("name") or pid
-
-    if Counter(current) == Counter(target):
-        moves = reorder_moves(current, target)
-        log(f"- {name}: restoring order from {backup_file} with {len(moves)} move(s)")
-        if not dry_run:
-            apply_moves(sp, pid, moves, meta.get("snapshot_id"))
-    elif all(it["uri"] and not it["is_local"] for it in data["items"]):
-        log(f"- {name}: contents differ from backup ({len(current)} now vs {len(target)}); replacing with backup")
-        if not dry_run:
-            replace_all(sp, pid, target)
-    else:
-        raise SpotifyError(
-            f"{name}: contents differ from the backup and the backup contains local/unavailable "
-            f"items that cannot be re-added through the API; restore manually"
-        )
+    # Greyed-out tracks can be written back; local files and data-less items cannot.
+    items = data["items"]
+    uris = [
+        it["uri"]
+        for it in items
+        if it.get("uri")
+        and not it["uri"].startswith("spotify:local:")
+        and it.get("dropped") not in ("local file", "no data from Spotify")
+    ]
+    skipped = len(items) - len(uris)
+    note = f" ({skipped} local/unknown item(s) can't be restored)" if skipped else ""
+    log(f"- {name}: restoring {len(uris)} item(s) in their order from {backup_file}{note}")
     if not dry_run:
-        verify(sp, pid, target, None)
+        replace_all(sp, pid, uris)
+        verify(sp, pid, uris, None)
         log("  restored, verified")
 
 
