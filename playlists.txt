@@ -18,9 +18,7 @@ https://open.spotify.com/playlist/0G0QlwLsXfL3ff0nX8wc1S?si=398addee39fe4278
 https://open.spotify.com/playlist/2KvA8ubKNY9aK0tkT5hnbO?si=2fcd3e2554824125
 
 # Classical/Instrumental
-# PAUSED: left partly written by the failed run on 2026-11-27. Restore it from that
-# run's backups (see README "Backups and undo", run ID 46057569800), then uncomment.
-# https://open.spotify.com/playlist/1fdZrdw4KkmrbTjMi25fd4?si=e56872185a5d4081
+https://open.spotify.com/playlist/1fdZrdw4KkmrbTjMi25fd4?si=e56872185a5d4081
 
 # Electronic/Ambient
 https://open.spotify.com/playlist/0gzTkdbAu9Mh7zjJebsGAL?si=c2d6239ac5894e13
